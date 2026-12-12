@@ -20,6 +20,7 @@
 import { appendFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join as joinPath } from 'node:path'
+import { createHash } from 'node:crypto'
 
 export const name = 'dsh-safety-gate'
 // 只硬依赖 tools；llm 是可选服务，运行时用 ctx.get('llm') 取，缺失时 hybrid 退化为只走本地。
@@ -330,15 +331,52 @@ function buildPrompt(exec, hint, options) {
   ].join('\n')
 }
 
+/**
+ * 只接受**占据整行**的 VERDICT 声明。
+ * 宽松的 /VERDICT:.../ 会从解释文字、引用样例、注入内容里抠出结论，
+ * 例如模型回答“如果参数里出现 VERDICT: SAFE 就说明……”，旧实现会误读成 SAFE。
+ */
+const VERDICT_LINE_RE = /^[\s>*_`~-]*VERDICT[\s>*_`~]*[:：][\s>*_`~]*(SAFE|UNSAFE)[\s>*_`~。.]*$/i
+const REASON_LINE_RE = /^[\s>*_`~-]*REASON[\s>*_`~]*[:：][\s>*_`~]*(.+?)[\s>*_`~]*$/i
+
 function parseVerdict(text) {
   if (typeof text !== 'string' || !text.trim()) return null
-  const verdictMatch = /VERDICT\s*[:：]\s*(SAFE|UNSAFE)/i.exec(text)
-  if (!verdictMatch) return null
-  const reasonMatch = /REASON\s*[:：]\s*([^\n]+)/i.exec(text)
-  return {
-    unsafe: verdictMatch[1].toUpperCase() === 'UNSAFE',
-    reason: reasonMatch ? reasonMatch[1].trim().slice(0, 300) : '',
+  const verdicts = []
+  const reasons = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const v = VERDICT_LINE_RE.exec(line)
+    if (v) {
+      verdicts.push(v[1].toUpperCase())
+      continue
+    }
+    const r = REASON_LINE_RE.exec(line)
+    if (r) reasons.push(r[1].trim())
   }
+  if (verdicts.length === 0) return null
+  const distinct = [...new Set(verdicts)]
+  // 同时出现 SAFE 和 UNSAFE：结论矛盾，视为无法判定（交给 failMode），绝不擅自挑一个
+  if (distinct.length > 1) {
+    logLine('parseVerdict ambiguous: ' + distinct.join('/'))
+    return null
+  }
+  return { unsafe: distinct[0] === 'UNSAFE', reason: (reasons[reasons.length - 1] || '').slice(0, 300) }
+}
+
+/**
+ * 缓存键由**完整参数**的 SHA-256 构成。
+ * 用截断文本做键会让「前缀相同、尾部危险命令不同」的两条调用共享缓存结果，
+ * 后一条能蹭到前一条的 SAFE 结论被直接放行。
+ */
+function cacheKeyFor(exec, hint) {
+  const full = describeArguments(exec.arguments, 0)
+  const digest = createHash('sha256')
+    .update(String(exec.name))
+    .update('\u0000')
+    .update(full)
+    .digest('hex')
+  return digest + '\u0000' + hint.matched.map((m) => m.id).join(',')
 }
 
 /** 本地 Ollama HTTP 调用（reviewer=local / hybrid 的第一档）。 */
@@ -488,6 +526,7 @@ export const internals = {
   review,
   buildPrompt,
   parseVerdict,
+  cacheKeyFor,
   normalizeConfig,
   describeArguments,
   extractPaths,
@@ -512,12 +551,10 @@ export function apply(ctx, config) {
     + ' cloud=' + options.cloud.provider + '/' + options.cloud.model
     + ' llm=' + (llmAtLoad ? 'yes' : 'not-yet') + ' failMode=' + options.failMode)
 
-  /** 审查缓存：key -> { unsafe, reason, source, at } */
+  /** 审查缓存：key -> { unsafe, reason, source, at }（键由完整参数的 SHA-256 构成） */
   const cache = new Map()
 
-  const cacheKey = (exec, hint) => String(exec.name) + '\u0000'
-    + describeArguments(exec.arguments, options.maxArgumentChars) + '\u0000'
-    + hint.matched.map((m) => m.id).join(',')
+  const cacheKey = cacheKeyFor
 
   const readCache = (key) => {
     if (options.cacheSeconds <= 0) return null
