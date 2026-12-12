@@ -22,7 +22,8 @@ import { tmpdir } from 'node:os'
 import { join as joinPath } from 'node:path'
 
 export const name = 'dsh-safety-gate'
-export const inject = { required: ['tools'], optional: ['llm'] }
+// 只硬依赖 tools；llm 是可选服务，运行时用 ctx.get('llm') 取，缺失时 hybrid 退化为只走本地。
+export const inject = ['tools']
 
 const LOG_PATH = process.env.DSH_SAFETY_GATE_LOG || joinPath(tmpdir(), 'dsh-safety-gate.log')
 
@@ -415,16 +416,18 @@ export const internals = {
 export function apply(ctx, config) {
   const options = normalizeConfig(config)
   if (!options.enabled) return
-  const llm = (() => {
+  // llm 是可选服务：每次审查时现取，这样它晚于本插件就绪也能用上。
+  const getLlm = () => {
     try {
       return typeof ctx.get === 'function' ? ctx.get('llm') : undefined
     } catch {
       return undefined
     }
-  })()
+  }
+  const llmAtLoad = getLlm()
   logLine('apply start reviewer=' + options.reviewer + ' local=' + options.local.model
     + ' cloud=' + options.cloud.provider + '/' + options.cloud.model
-    + ' llm=' + (llm ? 'yes' : 'no') + ' failMode=' + options.failMode)
+    + ' llm=' + (llmAtLoad ? 'yes' : 'not-yet') + ' failMode=' + options.failMode)
 
   /** 审查缓存：key -> { unsafe, reason, source, at } */
   const cache = new Map()
@@ -492,7 +495,7 @@ export function apply(ctx, config) {
 
     let verdict
     try {
-      verdict = await review(exec, hint, options, llm, exec.signal)
+      verdict = await review(exec, hint, options, getLlm(), exec.signal)
     } catch (error) {
       if (error && /cancelled|aborted/i.test(String(error.message)) && exec.signal && exec.signal.aborted) {
         return { kind: 'cancel' }
@@ -528,4 +531,5 @@ export function apply(ctx, config) {
       info: { name: 'SafetyGateDenied', code: 'SAFETY_GATE_DENY', reason: verdict.reason || '' },
     }
   }, { global: true })
+  logLine('listener registered')
 }

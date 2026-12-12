@@ -22,3 +22,4 @@
           - critical-rule
         failMode: allow
         cacheSeconds: 600
+        debug: false
