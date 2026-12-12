@@ -3,9 +3,22 @@
       name: dsh-safety-gate
       config:
         enabled: true
-        model: qwen3:30b-a3b
-        baseURL: http://127.0.0.1:11434
-        timeoutMs: 90000
-        keepAlive: 30m
+        # local = 只问本地 Ollama；cloud = 只问云端；hybrid = 本地先审 + 需要时云端复核
+        reviewer: hybrid
+        local:
+          model: qwen3:30b-a3b
+          baseURL: http://127.0.0.1:11434
+          timeoutMs: 90000
+          keepAlive: 30m
+        cloud:
+          provider: deepseek-account
+          model: deepseek-flash
+          timeoutMs: 60000
+        # hybrid 档下，满足任意一条就升级到云端复核（云端结论优先）
+        escalateOn:
+          - local-unavailable
+          - local-unparsed
+          - local-unsafe
+          - critical-rule
         failMode: allow
         cacheSeconds: 600

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "安全闸门",
-    "description": "危险操作（删文件、杀进程、改注册表、写系统目录或软件安装目录）执行前，先交给本地 Ollama 模型判定 SAFE / UNSAFE，判定 UNSAFE 就拒绝执行。普通读写不增加延迟。默认 fail-open：本地模型不可用时放行，不会把人锁死。",
+    "description": "危险操作（删文件、杀进程、改注册表、写系统目录或软件安装目录）执行前先交给模型审查，判定 UNSAFE 就拒绝执行。三档可选：local 只问本地 Ollama（免费离线）、cloud 只问 DSH 里的云端模型、hybrid 本地先审 + 需要时云端复核（默认，云端结论优先）。普通读写不增加延迟；默认 fail-open，模型全挂时放行。",
     "detail": "docs/DETAIL.md"
   }
 }

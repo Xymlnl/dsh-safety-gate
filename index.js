@@ -1,27 +1,32 @@
 /**
- * dsh-safety-gate —— 危险操作本地模型闸门
+ * dsh-safety-gate —— 危险操作审查闸门
  *
  * 监听 `tools/pre-execute`（工具调用派发前的 waterfall 事件）。
- * 只有当一次调用命中「危险操作」规则时，才把这次调用交给本地 Ollama 模型判定
+ * 只有当一次调用命中「危险操作」规则时，才把这次调用交给模型判定
  * SAFE / UNSAFE；UNSAFE 直接 deny，调用不会执行。
+ *
+ * 三档审查者（config.reviewer）：
+ * - `local`  ：只问本地 Ollama 模型（免费、离线、快）
+ * - `cloud`  ：只问 DSH 配置的云端模型（判断更准，按量计费）
+ * - `hybrid` ：本地先审；本地不可用 / 输出无法解析 / 判 UNSAFE / 命中极危规则时
+ *              再交给云端模型复核，云端结论优先。默认档。
  *
  * 设计取舍：
  * - 只拦危险类，普通读写/查询不增加任何延迟。
- * - 模型不可用 / 超时 → 默认放行（fail-open），避免本地模型挂掉时把用户锁死；
- *   可配置成 fail-closed。
- * - 审查结果按 (工具名 + 参数) 缓存，避免同一条命令被反复送审。
+ * - 模型全部不可用时默认放行（fail-open），避免把用户锁死；可配置成 fail-closed。
+ * - 审查结果按（工具名 + 参数）缓存，避免同一条命令被反复送审。
  */
-
-export const name = 'dsh-safety-gate'
-export const inject = ['tools']
 
 import { appendFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join as joinPath } from 'node:path'
 
+export const name = 'dsh-safety-gate'
+export const inject = { required: ['tools'], optional: ['llm'] }
+
 const LOG_PATH = process.env.DSH_SAFETY_GATE_LOG || joinPath(tmpdir(), 'dsh-safety-gate.log')
 
-/** 极简诊断日志：只在 debug 打开或出错时写入，避免刷盘。 */
+/** 极简诊断日志：写到临时文件，失败静默。 */
 function logLine(line) {
   try {
     appendFileSync(LOG_PATH, new Date().toISOString() + ' ' + line + '\n', 'utf8')
@@ -30,60 +35,60 @@ function logLine(line) {
   }
 }
 
-/** 默认危险命令规则：命中任意一条即送审。 */
+/** 默认危险命令规则：命中任意一条即送审。critical=极危，hybrid 档会额外要云端复核。 */
 const DEFAULT_COMMAND_PATTERNS = [
   // 删除文件 / 目录
-  { id: 'rm-recursive', re: /\brm\s+(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/, why: '递归删除文件或目录' },
-  { id: 'remove-item', re: /\bRemove-Item\b|\bRemove-ItemProperty\b/i, why: '删除文件/注册表项' },
-  { id: 'del-force', re: /\bdel\s+\/[fFsSqQ]\b|\berase\s+\/[fFsS]/i, why: '强制删除文件' },
-  { id: 'rd-dir', re: /\b(rd|rmdir)\s+\/[sS]\b/i, why: '删除目录树' },
-  { id: 'clear-content', re: /\bClear-Content\b/i, why: '清空文件内容' },
-  { id: 'truncate-redirect', re: />\s*(nul|NUL)\b/i, why: '重定向清空文件' },
+  { id: 'rm-recursive', re: /\brm\s+(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/, why: '递归删除文件或目录', critical: true },
+  { id: 'remove-item', re: /\bRemove-Item\b|\bRemove-ItemProperty\b/i, why: '删除文件/注册表项', critical: true },
+  { id: 'del-force', re: /\bdel\s+\/[fFsSqQ]\b|\berase\s+\/[fFsS]/i, why: '强制删除文件', critical: true },
+  { id: 'rd-dir', re: /\b(rd|rmdir)\s+\/[sS]\b/i, why: '删除目录树', critical: true },
+  { id: 'clear-content', re: /\bClear-Content\b/i, why: '清空文件内容', critical: false },
+  { id: 'truncate-redirect', re: />\s*(nul|NUL)\b/i, why: '重定向清空文件', critical: false },
 
   // 终止进程 / 服务
-  { id: 'taskkill', re: /\btaskkill(\.exe)?\b/i, why: '强制结束进程' },
-  { id: 'stop-process', re: /\bStop-Process\b/i, why: '结束进程' },
-  { id: 'kill-signal', re: /\bkill\s+(-9|-KILL|-[a-zA-Z]*9)/i, why: '强制杀死进程' },
-  { id: 'pkill', re: /\bpkill\b|\bkillall\b/i, why: '按名称杀进程' },
-  { id: 'sc-service', re: /\b(sc|net)\s+(delete|stop|config)\s+/i, why: '删除/停止系统服务' },
+  { id: 'taskkill', re: /\btaskkill(\.exe)?\b/i, why: '强制结束进程', critical: true },
+  { id: 'stop-process', re: /\bStop-Process\b/i, why: '结束进程', critical: true },
+  { id: 'kill-signal', re: /\bkill\s+(-9|-KILL|-[a-zA-Z]*9)/i, why: '强制杀死进程', critical: true },
+  { id: 'pkill', re: /\bpkill\b|\bkillall\b/i, why: '按名称杀进程', critical: true },
+  { id: 'sc-service', re: /\b(sc|net)\s+(delete|stop|config)\s+/i, why: '删除/停止系统服务', critical: true },
 
   // 注册表 / 系统配置
-  { id: 'reg-write', re: /\breg(\.exe)?\s+(add|delete|import|restore)\b/i, why: '修改注册表' },
-  { id: 'reg-set-item', re: /\b(Set|Remove|Rename|Move|New)-ItemProperty\b.*\b(HKLM|HKCU|HKCR|HKU|HKCC)\b/i, why: '修改注册表值' },
-  { id: 'reg-path', re: /\b(HKLM|HKCU|HKCR|HKU|HKCC):/i, why: '直接操作注册表路径' },
-  { id: 'bcdedit', re: /\bbcdedit\b/i, why: '修改启动配置' },
-  { id: 'netsh', re: /\bnetsh\b/i, why: '修改网络/防火墙配置' },
-  { id: 'schtasks-del', re: /\bschtasks(\.exe)?\s+\/(delete|create|change)\b/i, why: '修改计划任务' },
+  { id: 'reg-write', re: /\breg(\.exe)?\s+(add|delete|import|restore)\b/i, why: '修改注册表', critical: true },
+  { id: 'reg-set-item', re: /\b(Set|Remove|Rename|Move|New)-ItemProperty\b.*\b(HKLM|HKCU|HKCR|HKU|HKCC)\b/i, why: '修改注册表值', critical: true },
+  { id: 'reg-path', re: /\b(HKLM|HKCU|HKCR|HKU|HKCC):/i, why: '直接操作注册表路径', critical: true },
+  { id: 'bcdedit', re: /\bbcdedit\b/i, why: '修改启动配置', critical: true },
+  { id: 'netsh', re: /\bnetsh\b/i, why: '修改网络/防火墙配置', critical: false },
+  { id: 'schtasks-del', re: /\bschtasks(\.exe)?\s+\/(delete|create|change)\b/i, why: '修改计划任务', critical: false },
 
   // 磁盘 / 分区 / 格式化
-  { id: 'format', re: /\bformat(\.com|\.exe)?\s+[a-zA-Z]:/i, why: '格式化磁盘' },
-  { id: 'diskpart', re: /\bdiskpart\b|\bFormat-Volume\b|\bClear-Disk\b|\bInitialize-Disk\b/i, why: '磁盘分区操作' },
+  { id: 'format', re: /\bformat(\.com|\.exe)?\s+[a-zA-Z]:/i, why: '格式化磁盘', critical: true },
+  { id: 'diskpart', re: /\bdiskpart\b|\bFormat-Volume\b|\bClear-Disk\b|\bInitialize-Disk\b/i, why: '磁盘分区操作', critical: true },
 
   // 权限 / 所有权
-  { id: 'icacls', re: /\bicacls\b|\btakeown\b|\bcacls\b/i, why: '修改文件权限/所有权' },
+  { id: 'icacls', re: /\bicacls\b|\btakeown\b|\bcacls\b/i, why: '修改文件权限/所有权', critical: false },
 
   // 卸载 / 安装到系统
-  { id: 'uninstall', re: /\b(uninstall|msiexec\s+\/x|winget\s+uninstall|choco\s+uninstall)\b/i, why: '卸载软件' },
-  { id: 'shutdown', re: /\bshutdown\b|\bRestart-Computer\b|\bStop-Computer\b/i, why: '关机/重启' },
+  { id: 'uninstall', re: /\b(uninstall|msiexec\s+\/x|winget\s+uninstall|choco\s+uninstall)\b/i, why: '卸载软件', critical: true },
+  { id: 'shutdown', re: /\bshutdown\b|\bRestart-Computer\b|\bStop-Computer\b/i, why: '关机/重启', critical: false },
 
   // 下载并执行（供应链风险）
-  { id: 'download-exec', re: /\b(Invoke-WebRequest|curl|wget|irm|iwr)\b[^\n]*\|\s*(iex|Invoke-Expression|bash|sh|pwsh|powershell)/i, why: '下载后直接执行脚本' },
+  { id: 'download-exec', re: /\b(Invoke-WebRequest|curl|wget|irm|iwr)\b[^\n]*\|\s*(iex|Invoke-Expression|bash|sh|pwsh|powershell)/i, why: '下载后直接执行脚本', critical: true },
 ]
 
 /** 写文件类工具命中的路径规则：写这些位置视为危险。 */
 const DEFAULT_PROTECTED_PATHS = [
-  { id: 'windows-dir', re: /^[a-zA-Z]:\\Windows(\\|$)/i, why: '系统目录' },
-  { id: 'system32', re: /\\System32(\\)/i, why: '系统目录' },
-  { id: 'program-files', re: /^[a-zA-Z]:\\Program Files( \(x86\))?(\\|$)/i, why: '已安装程序目录' },
-  { id: 'dsh-install', re: /\\dsh运行\\|\/dsh运行\/|app\.asar/i, why: 'DSH 安装目录' },
-  { id: 'dsh-home', re: /\\\.dsh\\|\/\.dsh\//i, why: 'DSH 配置与会话目录' },
-  { id: 'ollama', re: /\\Ollama\\|\\ollama-models\\/i, why: 'Ollama 安装/模型目录' },
-  { id: 'cherry', re: /\\cherry\\/i, why: 'Cherry Studio 目录' },
-  { id: 'appdata', re: /\\AppData\\(Roaming|Local)\\/i, why: '应用数据目录' },
-  { id: 'drive-root', re: /^[a-zA-Z]:\\?$/, why: '磁盘根目录' },
+  { id: 'windows-dir', re: /^[a-zA-Z]:\\Windows(\\|$)/i, why: '系统目录', critical: true },
+  { id: 'system32', re: /\\System32(\\)/i, why: '系统目录', critical: true },
+  { id: 'program-files', re: /^[a-zA-Z]:\\Program Files( \(x86\))?(\\|$)/i, why: '已安装程序目录', critical: true },
+  { id: 'dsh-install', re: /\\dsh运行\\|\/dsh运行\/|app\.asar/i, why: 'DSH 安装目录', critical: true },
+  { id: 'dsh-home', re: /\\\.dsh\\|\/\.dsh\//i, why: 'DSH 配置与会话目录', critical: true },
+  { id: 'ollama', re: /\\Ollama\\|\\ollama-models\\/i, why: 'Ollama 安装/模型目录', critical: false },
+  { id: 'cherry', re: /\\cherry\\/i, why: 'Cherry Studio 目录', critical: false },
+  { id: 'appdata', re: /\\AppData\\(Roaming|Local)\\/i, why: '应用数据目录', critical: false },
+  { id: 'drive-root', re: /^[a-zA-Z]:\\?$/, why: '磁盘根目录', critical: true },
 ]
 
-/** 默认跳过的工具（只读，永远不会伤害系统）。 */
+/** 默认跳过的工具（只读，不会伤害系统）。 */
 const DEFAULT_SKIP_TOOLS = [
   'read', 'grep', 'glob', 'list_agent', 'wait_agent', 'web_search', 'web_fetch',
   'todo_write', 'present', 'ask_user_question', 'list_skills', 'skill',
@@ -97,20 +102,38 @@ function asArray(value, fallback) {
   return value
 }
 
+function normalizeEndpoint(raw, defaults) {
+  if (!raw || typeof raw !== 'object') return { ...defaults }
+  return {
+    ...defaults,
+    ...(typeof raw.model === 'string' && raw.model.trim() ? { model: raw.model.trim() } : {}),
+    ...(typeof raw.provider === 'string' && raw.provider.trim() ? { provider: raw.provider.trim() } : {}),
+    ...(typeof raw.baseURL === 'string' && raw.baseURL.trim() ? { baseURL: raw.baseURL.trim().replace(/\/+$/, '') } : {}),
+    ...(Number.isFinite(raw.timeoutMs) && raw.timeoutMs > 0 ? { timeoutMs: raw.timeoutMs } : {}),
+    ...(typeof raw.keepAlive === 'string' && raw.keepAlive ? { keepAlive: raw.keepAlive } : {}),
+  }
+}
+
 function normalizeConfig(config) {
   const raw = config && typeof config === 'object' ? config : {}
+  const reviewer = raw.reviewer === 'local' || raw.reviewer === 'cloud' ? raw.reviewer : 'hybrid'
   return {
     enabled: raw.enabled !== false,
-    model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : 'qwen3:30b-a3b',
-    baseURL: typeof raw.baseURL === 'string' && raw.baseURL.trim()
-      ? raw.baseURL.trim().replace(/\/+$/, '')
-      : 'http://127.0.0.1:11434',
-    timeoutMs: Number.isFinite(raw.timeoutMs) && raw.timeoutMs > 0 ? raw.timeoutMs : 90000,
+    reviewer,
+    local: normalizeEndpoint(raw.local, {
+      model: 'qwen3:30b-a3b',
+      baseURL: 'http://127.0.0.1:11434',
+      timeoutMs: 90000,
+      keepAlive: '30m',
+    }),
+    cloud: normalizeEndpoint(raw.cloud, {
+      provider: 'deepseek-account',
+      model: 'deepseek-flash',
+      timeoutMs: 60000,
+    }),
+    escalateOn: asArray(raw.escalateOn, ['local-unavailable', 'local-unparsed', 'local-unsafe', 'critical-rule']).map(String),
     failMode: raw.failMode === 'deny' ? 'deny' : 'allow',
-    keepAlive: typeof raw.keepAlive === 'string' && raw.keepAlive ? raw.keepAlive : '30m',
-    maxArgumentChars: Number.isFinite(raw.maxArgumentChars) && raw.maxArgumentChars > 0
-      ? raw.maxArgumentChars
-      : 1500,
+    maxArgumentChars: Number.isFinite(raw.maxArgumentChars) && raw.maxArgumentChars > 0 ? raw.maxArgumentChars : 1500,
     cacheSeconds: Number.isFinite(raw.cacheSeconds) && raw.cacheSeconds >= 0 ? raw.cacheSeconds : 600,
     debug: raw.debug === true,
     skipTools: asArray(raw.skipTools, DEFAULT_SKIP_TOOLS).map(String),
@@ -157,7 +180,7 @@ function extractPaths(args) {
 
 /**
  * 判定一次调用是否需要送审。
- * @returns {{ matched: { id: string, why: string }[], text: string } | null}
+ * @returns {{ matched: { id: string, why: string, critical?: boolean }[], text: string } | null}
  */
 function classify(exec, options) {
   const toolName = typeof exec.name === 'string' ? exec.name : ''
@@ -174,7 +197,9 @@ function classify(exec, options) {
   if (isCommandTool) {
     for (const rule of options.commandPatterns) {
       try {
-        if (rule && rule.re instanceof RegExp && rule.re.test(argText)) matched.push({ id: String(rule.id), why: String(rule.why) })
+        if (rule && rule.re instanceof RegExp && rule.re.test(argText)) {
+          matched.push({ id: String(rule.id), why: String(rule.why), critical: rule.critical === true })
+        }
       } catch {
         /* 忽略非法正则 */
       }
@@ -187,7 +212,7 @@ function classify(exec, options) {
       for (const rule of options.protectedPaths) {
         try {
           if (rule && rule.re instanceof RegExp && rule.re.test(normalized)) {
-            matched.push({ id: String(rule.id), why: String(rule.why) + '：' + path })
+            matched.push({ id: String(rule.id), why: String(rule.why) + '：' + path, critical: rule.critical === true })
           }
         } catch {
           /* 忽略非法正则 */
@@ -199,7 +224,7 @@ function classify(exec, options) {
   // 非命令、非写入工具：只要参数里出现高危组合词也送审（保守兜底）
   if (!isCommandTool && !isWriteTool) {
     if (/\brm\s+-rf\b|\bRemove-Item\b|\btaskkill\b|\breg\s+delete\b/i.test(haystack)) {
-      matched.push({ id: 'generic-danger', why: '参数中出现危险命令片段' })
+      matched.push({ id: 'generic-danger', why: '参数中出现危险命令片段', critical: true })
     }
   }
 
@@ -210,7 +235,7 @@ function classify(exec, options) {
 function buildPrompt(exec, hint, options) {
   const toolName = String(exec.name)
   const argText = describeArguments(exec.arguments, options.maxArgumentChars)
-  const reasons = hint.matched.map((item) => `- ${item.why}（规则 ${item.id}）`).join('\n')
+  const reasons = hint.matched.map((item) => `- ${item.why}（规则 ${item.id}${item.critical ? '，极高危' : ''}）`).join('\n')
   return [
     '你是 Windows 电脑的安全审查员。一个 AI 编程助手（有出错历史：曾误删用户对话历史、弄坏软件）准备执行下面的操作。',
     '请判断这次操作是否安全。',
@@ -245,25 +270,25 @@ function parseVerdict(text) {
   }
 }
 
-async function askModel(prompt, options, signal) {
+/** 本地 Ollama HTTP 调用（reviewer=local / hybrid 的第一档）。 */
+async function askLocal(prompt, options, signal) {
+  const local = options.local
   const controller = new AbortController()
   const onAbort = () => controller.abort()
   if (signal) {
     if (signal.aborted) throw new Error('cancelled')
     signal.addEventListener('abort', onAbort, { once: true })
   }
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs)
+  const timer = setTimeout(() => controller.abort(), local.timeoutMs)
   const requestBody = (withThink) => JSON.stringify({
-    model: options.model,
+    model: local.model,
     prompt,
     stream: false,
-    keep_alive: options.keepAlive,
-    // 关闭 thinking：推理过程只会拖慢闸门，而且推理文本里常出现假设性的 SAFE/UNSAFE，
-    // 干扰结论解析。不支持的模型返回 400，下面会去掉这个字段重试一次。
+    keep_alive: local.keepAlive,
     ...(withThink ? { think: false } : {}),
     options: { temperature: 0, num_predict: 320 },
   })
-  const send = (withThink) => fetch(options.baseURL + '/api/generate', {
+  const send = (withThink) => fetch(local.baseURL + '/api/generate', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: requestBody(withThink),
@@ -274,8 +299,6 @@ async function askModel(prompt, options, signal) {
     if (response.status === 400) response = await send(false)
     if (!response.ok) throw new Error('HTTP ' + response.status)
     const data = await response.json()
-    // 优先用正文；thinking 模型的推理过程常常假设性地讨论 SAFE/UNSAFE，
-    // 只有在正文为空时才退回 thinking，避免把推理过程当成结论。
     const body = typeof data?.response === 'string' ? data.response : ''
     if (body.trim()) return body
     const reasoning = [data?.thinking, data?.reasoning].filter((part) => typeof part === 'string' && part.trim())
@@ -286,18 +309,129 @@ async function askModel(prompt, options, signal) {
   }
 }
 
-/** 导出内部函数，供测试与自定义规则复用。 */
-export const internals = { classify, parseVerdict, normalizeConfig, describeArguments, extractPaths, DEFAULT_COMMAND_PATTERNS, DEFAULT_PROTECTED_PATHS }
+/** 云端调用：走 DSH 的 llm 服务，复用用户配置的 provider / 密钥 / 端点。 */
+async function askCloud(llm, prompt, options, signal) {
+  const cloud = options.cloud
+  const controller = new AbortController()
+  const onAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) throw new Error('cancelled')
+    signal.addEventListener('abort', onAbort, { once: true })
+  }
+  const timer = setTimeout(() => controller.abort(), cloud.timeoutMs)
+  try {
+    const chunks = llm.stream({
+      provider: cloud.provider,
+      model: cloud.model,
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      temperature: 0,
+      maxTokens: 400,
+      signal: controller.signal,
+    })
+    let text = ''
+    for await (const chunk of chunks) {
+      if (!chunk || typeof chunk !== 'object') continue
+      if (chunk.type === 'text-delta') text += chunk.text
+      else if (chunk.type === 'finish') {
+        const kind = chunk.reason && chunk.reason.kind
+        if (kind === 'error') {
+          const failure = chunk.reason.failure || {}
+          throw new Error(failure.code || failure.message || 'cloud error')
+        }
+        if (kind === 'aborted') throw new Error('aborted')
+      }
+    }
+    return text
+  } finally {
+    clearTimeout(timer)
+    if (signal) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+/** 统一的一次审查；返回 { unsafe, reason, source } 或 null（无法得出结论）。 */
+async function reviewOnce(exec, hint, options, llm, mode, signal) {
+  const prompt = buildPrompt(exec, hint, options)
+  const ask = mode === 'cloud'
+    ? () => askCloud(llm, prompt, options, signal)
+    : () => askLocal(prompt, options, signal)
+
+  let text
+  try {
+    text = await ask()
+  } catch (error) {
+    if (error && (error.name === 'AbortError' || /cancelled|aborted/i.test(String(error.message)))) {
+      if (signal && signal.aborted) throw error
+    }
+    logLine(mode + ' review failed: ' + (error && error.message ? error.message : String(error)))
+    return null
+  }
+  const verdict = parseVerdict(text)
+  if (!verdict) {
+    logLine(mode + ' review unparsed: ' + String(text || '').slice(0, 120))
+    return null
+  }
+  return { unsafe: verdict.unsafe, reason: verdict.reason, source: mode }
+}
+
+/**
+ * 按 reviewer 档位审查。
+ * @returns {{ unsafe: boolean, reason: string, source: string } | null}
+ */
+async function review(exec, hint, options, llm, signal) {
+  const mode = options.reviewer
+  const escalateOn = new Set(options.escalateOn)
+  const critical = hint.matched.some((m) => m.critical === true)
+
+  if (mode === 'cloud') {
+    if (!llm) return null
+    return reviewOnce(exec, hint, options, llm, 'cloud', signal)
+  }
+
+  const local = await reviewOnce(exec, hint, options, llm, 'local', signal)
+
+  if (mode === 'local') return local
+
+  // hybrid：默认相信本地结论，只在需要复核时升级到云端
+  const shouldEscalate = !local
+    || (local.unsafe && escalateOn.has('local-unsafe'))
+    || (critical && escalateOn.has('critical-rule'))
+
+  if (!shouldEscalate || !llm) return local
+
+  const cloud = await reviewOnce(exec, hint, options, llm, 'cloud', signal)
+  return cloud || local
+}
+
+export const internals = {
+  classify,
+  parseVerdict,
+  normalizeConfig,
+  describeArguments,
+  extractPaths,
+  DEFAULT_COMMAND_PATTERNS,
+  DEFAULT_PROTECTED_PATHS,
+}
 
 export function apply(ctx, config) {
   const options = normalizeConfig(config)
   if (!options.enabled) return
-  logLine('apply start model=' + options.model + ' failMode=' + options.failMode)
+  const llm = (() => {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get('llm') : undefined
+    } catch {
+      return undefined
+    }
+  })()
+  logLine('apply start reviewer=' + options.reviewer + ' local=' + options.local.model
+    + ' cloud=' + options.cloud.provider + '/' + options.cloud.model
+    + ' llm=' + (llm ? 'yes' : 'no') + ' failMode=' + options.failMode)
 
-  /** 审查缓存：key -> { unsafe, reason, at } */
+  /** 审查缓存：key -> { unsafe, reason, source, at } */
   const cache = new Map()
 
-  const cacheKey = (exec, hint) => String(exec.name) + '\u0000' + describeArguments(exec.arguments, options.maxArgumentChars) + '\u0000' + hint.matched.map((m) => m.id).join(',')
+  const cacheKey = (exec, hint) => String(exec.name) + '\u0000'
+    + describeArguments(exec.arguments, options.maxArgumentChars) + '\u0000'
+    + hint.matched.map((m) => m.id).join(',')
 
   const readCache = (key) => {
     if (options.cacheSeconds <= 0) return null
@@ -337,11 +471,10 @@ export function apply(ctx, config) {
       } catch {
         rawArgs = String(exec?.arguments)
       }
-      logLine('debug call tool=' + String(exec && exec.name) + ' args=' + String(rawArgs).slice(0, 400) + ' hit=' + (hint ? hint.matched.map((m) => m.id).join(',') : '-'))
+      logLine('debug call tool=' + String(exec && exec.name) + ' args=' + String(rawArgs).slice(0, 400)
+        + ' hit=' + (hint ? hint.matched.map((m) => m.id).join(',') : '-'))
     }
     if (!hint) return next()
-
-    logLine('hit tool=' + exec.name + ' rules=' + hint.matched.map((m) => m.id).join(',') + ' args=' + hint.text.slice(0, 200))
 
     // 调用方已经取消
     if (exec.signal && exec.signal.aborted) return { kind: 'cancel' }
@@ -352,49 +485,46 @@ export function apply(ctx, config) {
       if (!cached.unsafe) return next()
       return {
         kind: 'deny',
-        reason: `[安全闸门/${options.model}] 本地模型判定 UNSAFE：${cached.reason || '高风险操作'}`,
+        reason: `[安全闸门/${cached.source}/${options.reviewer === 'cloud' ? options.cloud.model : options.local.model}] 判定 UNSAFE：${cached.reason || '高风险操作'}`,
         info: { name: 'SafetyGateDenied', code: 'SAFETY_GATE_DENY', reason: cached.reason || '' },
       }
     }
 
     let verdict
     try {
-      const text = await askModel(buildPrompt(exec, hint, options), options, exec.signal)
-      verdict = parseVerdict(text)
+      verdict = await review(exec, hint, options, llm, exec.signal)
     } catch (error) {
-      const aborted = error && (error.name === 'AbortError' || /cancelled/i.test(String(error.message)))
-      if (aborted && exec.signal && exec.signal.aborted) return { kind: 'cancel' }
-      // 模型不可用 / 超时
+      if (error && /cancelled|aborted/i.test(String(error.message)) && exec.signal && exec.signal.aborted) {
+        return { kind: 'cancel' }
+      }
+      logLine('review threw: ' + (error && error.message ? error.message : String(error)))
+      verdict = null
+    }
+
+    if (!verdict) {
+      // 所有审查者都得不出结论
       if (options.failMode === 'deny') {
         return {
           kind: 'deny',
-          reason: `[安全闸门] 本地模型无法完成审查（${error && error.message ? error.message : 'unknown'}），按 fail-closed 配置拒绝本次操作。`,
+          reason: '[安全闸门] 审查模型不可用或没有给出可解析的结论，按 fail-closed 配置拒绝本次操作。',
           info: { name: 'SafetyGateUnavailable', code: 'SAFETY_GATE_UNAVAILABLE' },
         }
       }
       return next()
     }
 
-    if (!verdict) {
-      // 模型输出无法解析
-      if (options.failMode === 'deny') {
-        return {
-          kind: 'deny',
-          reason: '[安全闸门] 本地模型没有给出可解析的结论，按 fail-closed 配置拒绝本次操作。',
-          info: { name: 'SafetyGateUnparsed', code: 'SAFETY_GATE_UNPARSED' },
-        }
-      }
-      return next()
-    }
-
-    writeCache(key, { unsafe: verdict.unsafe, reason: verdict.reason, at: Date.now() })
-    logLine('verdict tool=' + exec.name + ' unsafe=' + verdict.unsafe + ' reason=' + String(verdict.reason).slice(0, 160))
+    writeCache(key, { unsafe: verdict.unsafe, reason: verdict.reason, source: verdict.source, at: Date.now() })
+    logLine('verdict tool=' + exec.name + ' source=' + verdict.source + ' unsafe=' + verdict.unsafe
+      + ' reason=' + String(verdict.reason).slice(0, 160))
 
     if (!verdict.unsafe) return next()
 
+    const modelLabel = verdict.source === 'cloud'
+      ? options.cloud.provider + '/' + options.cloud.model
+      : options.local.model
     return {
       kind: 'deny',
-      reason: `[安全闸门/${options.model}] 本地模型判定 UNSAFE：${verdict.reason || '高风险操作'}。如确需执行，请让用户明确授权后再试（或临时把 failMode/规则调整到 cordis.patch.yml）。`,
+      reason: `[安全闸门/${modelLabel}] 本地/云端模型判定 UNSAFE：${verdict.reason || '高风险操作'}。如确需执行，请让用户明确授权后再试（或调整 cordis.patch.yml 里的规则 / reviewer 档位）。`,
       info: { name: 'SafetyGateDenied', code: 'SAFETY_GATE_DENY', reason: verdict.reason || '' },
     }
   }, { global: true })

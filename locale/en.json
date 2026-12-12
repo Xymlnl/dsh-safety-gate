@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Safety gate",
-    "description": "Asks a local Ollama model to review destructive tool calls (deleting files, ending processes, editing the registry or system folders) and blocks the call when the model answers UNSAFE. Ordinary reads and writes run without any delay. Fail-open by default: when the model is unreachable the call proceeds, so a stopped Ollama never locks you out.",
+    "description": "Reviews destructive tool calls (deleting files, ending processes, editing the registry or system folders) with a model before they run, and blocks them when the verdict is UNSAFE. Three reviewer modes: local (Ollama only, free and offline), cloud (the provider configured in DSH), and hybrid (local first, cloud re-check on demand — the default, cloud wins). Reads and safe writes add no delay; fail-open by default so a stopped model never locks you out.",
     "detail": "docs/DETAIL.md"
   }
 }

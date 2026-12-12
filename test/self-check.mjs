@@ -66,18 +66,26 @@ for (const [text, expectUnsafe, label] of verdicts) {
 }
 
 console.log('\n== 3. 配置归一化 ==')
-const c1 = normalizeConfig({ model: ' qwen3:4b ', failMode: 'deny', timeoutMs: 5000 })
-record(c1.model === 'qwen3:4b', '模型名去空格', c1.model)
+const c1 = normalizeConfig({ local: { model: ' qwen3:4b ', timeoutMs: 5000 }, failMode: 'deny' })
+record(c1.local.model === 'qwen3:4b', '本地模型名去空格', c1.local.model)
+record(c1.local.timeoutMs === 5000, '本地超时', String(c1.local.timeoutMs))
 record(c1.failMode === 'deny', 'failMode=deny', c1.failMode)
-record(c1.timeoutMs === 5000, 'timeoutMs', String(c1.timeoutMs))
 const c2 = normalizeConfig(null)
-record(c2.failMode === 'allow' && c2.model === 'qwen3:30b-a3b', '默认值', c2.model + '/' + c2.failMode)
-const c3 = normalizeConfig({ baseURL: 'http://127.0.0.1:11434///' })
-record(c3.baseURL === 'http://127.0.0.1:11434', 'baseURL 去掉尾部斜杠', c3.baseURL)
+record(c2.reviewer === 'hybrid', '默认 reviewer=hybrid', c2.reviewer)
+record(c2.local.model === 'qwen3:30b-a3b', '默认本地模型', c2.local.model)
+record(c2.cloud.provider === 'deepseek-account' && c2.cloud.model === 'deepseek-flash', '默认云端路由', c2.cloud.provider + '/' + c2.cloud.model)
+const c3 = normalizeConfig({ local: { baseURL: 'http://127.0.0.1:11434///' } })
+record(c3.local.baseURL === 'http://127.0.0.1:11434', 'baseURL 去掉尾部斜杠', c3.local.baseURL)
+const c4 = normalizeConfig({ reviewer: 'cloud' })
+record(c4.reviewer === 'cloud', '显式 cloud 档', c4.reviewer)
+const c5 = normalizeConfig({ reviewer: '乱写' })
+record(c5.reviewer === 'hybrid', '非法档位回落 hybrid', c5.reviewer)
+const criticalHit = runClassify('pwsh', { command: 'Remove-Item -Recurse C:\\Users\\x' })
+record(criticalHit !== null && criticalHit.matched.some((m) => m.critical === true), '极危规则打上 critical 标记', criticalHit ? criticalHit.matched.map((m) => m.id + ':' + m.critical).join(',') : 'null')
 
 console.log('\n== 4. 插件装载与决策 ==')
 const handlers = {}
-const fakeCtx = { on: (event, handler) => { handlers[event] = handler; return () => {} } }
+const fakeCtx = { on: (event, handler) => { handlers[event] = handler; return () => {} }, get: () => undefined }
 const { apply } = await import('../index.js')
 apply(fakeCtx, { enabled: true, model: 'no-such-model-xyz', timeoutMs: 1500, failMode: 'allow' })
 record(typeof handlers['tools/pre-execute'] === 'function', '注册了 tools/pre-execute 监听器')
