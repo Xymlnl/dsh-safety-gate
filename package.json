@@ -10,6 +10,10 @@
     "./icon": "./icon.svg"
   },
   "files": ["index.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md"],
+  "scripts": {
+    "test": "node test/self-check.mjs",
+    "test:e2e": "node test/e2e-ollama.mjs"
+  },
   "keywords": ["dsh", "dsh-bundle", "safety", "guard", "ollama"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" }
