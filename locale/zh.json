@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "安全闸门",
+    "description": "危险操作（删文件、杀进程、改注册表、写系统目录或软件安装目录）执行前，先交给本地 Ollama 模型判定 SAFE / UNSAFE，判定 UNSAFE 就拒绝执行。普通读写不增加延迟。默认 fail-open：本地模型不可用时放行，不会把人锁死。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Safety gate">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4f8cff"/>
+      <stop offset="1" stop-color="#2b5fd9"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 4 8 12v18c0 14 10 24 24 30 14-6 24-16 24-30V12L32 4z" fill="url(#g)"/>
+  <path d="M32 9.5 13 15.8V30c0 11.6 8 20.2 19 25.6C43 50.2 51 41.6 51 30V15.8L32 9.5z" fill="none" stroke="#dce9ff" stroke-width="2" opacity=".85"/>
+  <path d="M24 31.5 29.5 37 41 25.5" fill="none" stroke="#ffffff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

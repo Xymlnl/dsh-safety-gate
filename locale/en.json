@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Safety gate",
+    "description": "Asks a local Ollama model to review destructive tool calls (deleting files, ending processes, editing the registry or system folders) and blocks the call when the model answers UNSAFE. Ordinary reads and writes run without any delay. Fail-open by default: when the model is unreachable the call proceeds, so a stopped Ollama never locks you out.",
+    "detail": "docs/DETAIL.md"
+  }
+}

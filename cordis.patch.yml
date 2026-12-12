@@ -1,0 +1,11 @@
+- insert:
+    - id: dsh-safety-gate
+      name: dsh-safety-gate
+      config:
+        enabled: true
+        model: qwen3:30b-a3b
+        baseURL: http://127.0.0.1:11434
+        timeoutMs: 90000
+        keepAlive: 30m
+        failMode: allow
+        cacheSeconds: 600
