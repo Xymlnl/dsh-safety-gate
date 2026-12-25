@@ -93,6 +93,11 @@ console.log('\n== 2b. 回归：缓存键必须基于完整参数 ==')
   const spacedKeyA = cacheKeyFor({ name: 'pwsh', arguments: { command: spacedA } }, spacedHintA)
   const spacedKeyB = cacheKeyFor({ name: 'pwsh', arguments: { command: spacedB } }, spacedHintB)
   record(spacedKeyA !== spacedKeyB, '引号内空格不同的原始参数不会共享缓存键')
+
+  const cyclic = {}
+  cyclic.self = cyclic
+  record(cacheKeyFor({ name: 'pwsh', arguments: cyclic }, hA) === null,
+    '循环引用参数不生成可碰撞缓存键')
 }
 
 console.log('\n== 3. 回归：P3 提示词注入 ==')
