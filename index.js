@@ -370,13 +370,20 @@ function parseVerdict(text) {
  * 后一条能蹭到前一条的 SAFE 结论被直接放行。
  */
 function cacheKeyFor(exec, hint) {
-  const full = describeArguments(exec.arguments, 0)
+  // 不复用 describeArguments：它会压缩空白以便展示，可能把引号内有语义差异的参数归一化。
+  // 缓存键必须基于原始、完整的 JSON 参数；无法序列化时不应制造可碰撞的缓存键。
+  let rawArguments
+  try {
+    rawArguments = JSON.stringify(exec.arguments)
+  } catch {
+    return null
+  }
+  if (rawArguments === undefined) rawArguments = String(exec.arguments)
+  const ruleIds = hint.matched.map((m) => m.id)
   const digest = createHash('sha256')
-    .update(String(exec.name))
-    .update('\u0000')
-    .update(full)
+    .update(JSON.stringify([String(exec.name), rawArguments, ruleIds]))
     .digest('hex')
-  return digest + '\u0000' + hint.matched.map((m) => m.id).join(',')
+  return digest
 }
 
 /** 本地 Ollama HTTP 调用（reviewer=local / hybrid 的第一档）。 */
