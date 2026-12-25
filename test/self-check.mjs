@@ -84,6 +84,20 @@ console.log('\n== 2b. 回归：缓存键必须基于完整参数 ==')
   record(/^[0-9a-f]{64}/.test(kA), '缓存键是 SHA-256 十六进制（不含明文参数）', String(kA.length) + ' 字符')
   const kOther = cacheKeyFor({ name: 'write', arguments: { command: cmdA } }, hA)
   record(kA !== kOther, '不同工具名生成不同缓存键')
+
+  // 展示文本会压缩空白，但 PowerShell 引号内的空格可能属于真实参数值。
+  const spacedA = "Remove-Item -Recurse 'C:\\Users\\John  Doe'"
+  const spacedB = "Remove-Item -Recurse 'C:\\Users\\John Doe'"
+  const spacedHintA = runClassify('pwsh', { command: spacedA })
+  const spacedHintB = runClassify('pwsh', { command: spacedB })
+  const spacedKeyA = cacheKeyFor({ name: 'pwsh', arguments: { command: spacedA } }, spacedHintA)
+  const spacedKeyB = cacheKeyFor({ name: 'pwsh', arguments: { command: spacedB } }, spacedHintB)
+  record(spacedKeyA !== spacedKeyB, '引号内空格不同的原始参数不会共享缓存键')
+
+  const cyclic = {}
+  cyclic.self = cyclic
+  record(cacheKeyFor({ name: 'pwsh', arguments: cyclic }, hA) === null,
+    '循环引用参数不生成可碰撞缓存键')
 }
 
 console.log('\n== 3. 回归：P3 提示词注入 ==')
