@@ -610,7 +610,8 @@ export function apply(ctx, config) {
     if (exec.signal && exec.signal.aborted) return { kind: 'cancel' }
 
     const key = cacheKey(exec, hint)
-    const cached = readCache(key)
+    // 非 JSON 参数无法形成可靠的内容寻址键：跳过缓存，不能让 null 键被不同调用共享。
+    const cached = key === null ? null : readCache(key)
     if (cached) {
       if (!cached.unsafe) return next()
       return {
@@ -643,7 +644,9 @@ export function apply(ctx, config) {
       return next()
     }
 
-    writeCache(key, { unsafe: verdict.unsafe, reason: verdict.reason, source: verdict.source, at: Date.now() })
+    if (key !== null) {
+      writeCache(key, { unsafe: verdict.unsafe, reason: verdict.reason, source: verdict.source, at: Date.now() })
+    }
     logLine('verdict tool=' + exec.name + ' source=' + verdict.source + ' unsafe=' + verdict.unsafe
       + ' reason=' + String(verdict.reason).slice(0, 160))
 
